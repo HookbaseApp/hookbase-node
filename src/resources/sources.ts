@@ -1,9 +1,16 @@
-import { BaseResource, type ApiClient } from './base';
+import { BaseResource, NO_AMBIGUOUS_RETRY, type ApiClient } from './base';
 import { importBody } from './wire';
 import type {
   Source,
   SourceWithSecret,
   PendingVerification,
+  SourceConnection,
+  ConnectSourceInput,
+  ConnectSourceResult,
+  UpdateSourceConnectionInput,
+  DisconnectSourceResult,
+  RecoveryItem,
+  ListRecoveryItemsParams,
   CreateSourceInput,
   UpdateSourceInput,
   ListSourcesParams,
@@ -215,6 +222,135 @@ export class SourcesResource extends BaseResource {
       `/api/sources/${encodeURIComponent(id)}/pending-verification/adopt`,
       { requestOptions: options }
     );
+  }
+
+  /**
+   * The source's connection to its provider (Stripe, GitHub or Paddle), or null when it isn't
+   * connected. The stored key is never returned, only `credentialHint`.
+   */
+  async getConnection(
+    id: string,
+    options?: RequestOptions
+  ): Promise<SourceConnection | null> {
+    const response = await this.client.request<{ connection: SourceConnection | null }>(
+      'GET',
+      `/api/sources/${encodeURIComponent(id)}/connection`,
+      { requestOptions: options }
+    );
+    return response.connection ?? null;
+  }
+
+  /**
+   * Connect the source to its provider with a least-privilege API key. Hookbase registers a
+   * webhook at the source's ingest URL, takes its signing secret from the provider, and turns on
+   * signature rejection and duplicate detection; recovery of missed events starts on (it runs on
+   * Pro and Business plans). Read `warnings` for anything to fix at the provider.
+   *
+   * Errors carry the API's `code`: `INVALID_CREDENTIAL` (400, a key of the wrong kind),
+   * `PROVIDER_CREDENTIAL_INVALID`, `PROVIDER_PERMISSION_DENIED`, `PROVIDER_NOT_FOUND` and
+   * `PROVIDER_REJECTED` (422), `CONNECTION_CONFLICT` (409), `RATE_LIMITED` and
+   * `PROVIDER_RATE_LIMITED` (429, with `retryAfter`), `PROVIDER_UNAVAILABLE` (502), and
+   * `RATE_LIMIT_UNAVAILABLE` or `CONNECT_OUTCOME_UNKNOWN` (503).
+   *
+   * Not retried on a timeout, 5xx or dropped connection: the first attempt may have registered the
+   * webhook, so a second could register another and spends the connect limit (10 an hour per
+   * organization). After one of those, or a `CONNECT_OUTCOME_UNKNOWN`, call `getConnection()` to
+   * see whether it went through. A 429 is still retried.
+   */
+  async connect(
+    id: string,
+    data: ConnectSourceInput,
+    options?: RequestOptions
+  ): Promise<ConnectSourceResult> {
+    const response = await this.client.request<{
+      connection: SourceConnection;
+      warnings?: string[];
+    }>('PUT', `/api/sources/${encodeURIComponent(id)}/connection`, {
+      body: data,
+      requestOptions: options,
+      [NO_AMBIGUOUS_RETRY]: true,
+    });
+    return { connection: response.connection, warnings: response.warnings ?? [] };
+  }
+
+  /**
+   * Replace the connection's API key, turn recovery on or off, or both. A new key must be for the
+   * same provider account and environment; saving one sets the status back to `active` and
+   * schedules a recovery run. Turning recovery on needs a Pro or Business plan.
+   *
+   * With a `credential`, not retried on a timeout, 5xx or dropped connection (a key update tries
+   * the key at the provider and shares connect's rate limit); a 429 is still retried. With only
+   * `reconcileEnabled`, retried as usual.
+   */
+  async updateConnection(
+    id: string,
+    data: UpdateSourceConnectionInput,
+    options?: RequestOptions
+  ): Promise<SourceConnection> {
+    const response = await this.client.request<{ connection: SourceConnection }>(
+      'PATCH',
+      `/api/sources/${encodeURIComponent(id)}/connection`,
+      {
+        body: data,
+        requestOptions: options,
+        [NO_AMBIGUOUS_RETRY]: data.credential !== undefined,
+      }
+    );
+    return response.connection;
+  }
+
+  /**
+   * Disconnect the source: Hookbase deletes the webhook it registered and the stored key, and
+   * recovery stops. The source keeps its current settings, including the signing secret. A
+   * provider failure doesn't fail the call; `remoteRemoved`, `retrying` and `message` say what
+   * became of the webhook. 404 when the source isn't connected.
+   */
+  async disconnect(
+    id: string,
+    options?: RequestOptions
+  ): Promise<DisconnectSourceResult> {
+    return this.client.request<DisconnectSourceResult>(
+      'DELETE',
+      `/api/sources/${encodeURIComponent(id)}/connection`,
+      { requestOptions: options }
+    );
+  }
+
+  /**
+   * Recover missed events now instead of at the next scheduled run. The run starts within a
+   * minute; read `getConnection()` for its result (`lastRun`). Pro and Business plans.
+   *
+   * A refusal is a 409 `HookbaseApiError` with `code` `RECONCILE_REFUSED` and a `reason`:
+   * `pending`, `credential_invalid`, `disabled`, `running` or `too_soon` (a run finished in the
+   * last 5 minutes). 404 when the source isn't connected.
+   */
+  async runRecovery(
+    id: string,
+    options?: RequestOptions
+  ): Promise<{ queued: boolean }> {
+    return this.client.request<{ queued: boolean }>(
+      'POST',
+      `/api/sources/${encodeURIComponent(id)}/connection/reconcile`,
+      { requestOptions: options }
+    );
+  }
+
+  /**
+   * The recovery ledger: events recovery found missing for this source and what became of each,
+   * newest first. Kept for 35 days after their last change. Empty when the source isn't
+   * connected.
+   */
+  async listRecoveryItems(
+    id: string,
+    params: ListRecoveryItemsParams = {},
+    options?: RequestOptions
+  ): Promise<RecoveryItem[]> {
+    const response = await this.client.request<{ items: RecoveryItem[] }>(
+      'GET',
+      `/api/sources/${encodeURIComponent(id)}/connection/items`,
+      { query: this.buildQuery(params), requestOptions: options }
+    );
+    return response.items ?? [];
   }
 
   /**

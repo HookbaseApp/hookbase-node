@@ -1101,6 +1101,11 @@ export interface Source {
   routeCount: number;
   /** Returned by `get()` and `create()`. Not included in `list()` responses. */
   ingestUrl?: string;
+  /**
+   * The source's provider connection (`sources.connect()`), or null when it isn't connected.
+   * Sent by `get()` and `list()` only. `sources.getConnection()` has the full connection.
+   */
+  connection?: SourceConnectionSummary | null;
   createdAt: string;
   updatedAt: string;
 }
@@ -1132,6 +1137,267 @@ export interface PendingVerification {
   token: string;
   receivedAt: string;
   clientIp: string | null;
+}
+
+// ============================================
+// Source Connections (Inbound)
+// ============================================
+
+/**
+ * A provider a source can be connected to. The API accepts `stripe`, `github` and `paddle`; any
+ * other string is allowed so a provider added later still reads (and the API answers an unknown
+ * one with a 400).
+ */
+export type SourceConnectionProvider = 'stripe' | 'github' | 'paddle' | (string & {});
+
+/** From the key's prefix: `live` or `test` (Stripe), `live` (GitHub), `live` or `sandbox` (Paddle). */
+export type SourceConnectionEnvironment = 'live' | 'test' | 'sandbox' | (string & {});
+
+/**
+ * - `pending`: a connect is in progress.
+ * - `active`: registered and in use.
+ * - `error`: the last recovery run failed (see `lastError`).
+ * - `credential_invalid`: the provider refused the stored key; replace it with
+ *   `sources.updateConnection(id, { credential })`.
+ */
+export type SourceConnectionStatus =
+  | 'pending'
+  | 'active'
+  | 'error'
+  | 'credential_invalid'
+  | (string & {});
+
+/**
+ * How recovery got an event to the source: `self_ingest` (Hookbase fetched the Stripe event and
+ * ingested it), `redelivery` (GitHub was asked to redeliver) or `replay` (Paddle was asked to
+ * replay the notification).
+ */
+export type RecoveryMethod = 'self_ingest' | 'redelivery' | 'replay' | (string & {});
+
+/**
+ * - `pending`: requested or to be retried, not arrived yet.
+ * - `recovered`: it reached the source.
+ * - `gave_up`: 3 attempts failed, or the provider no longer has it.
+ */
+export type RecoveryItemStatus = 'pending' | 'recovered' | 'gave_up' | (string & {});
+
+/**
+ * Why a recovery run ended. `needs_action`: something on the provider or source has to change (a
+ * permission, a missing webhook, the source's IP allowlist); `lastError` says what.
+ * `source_unavailable`: the source is disabled.
+ */
+export type RecoveryStoppedReason =
+  | 'caught_up'
+  | 'behind'
+  | 'rate_limited'
+  | 'credential_invalid'
+  | 'provider_error'
+  | 'needs_action'
+  | 'source_unavailable'
+  | 'ingest_error'
+  | 'internal_error'
+  | (string & {});
+
+/** What `Source.connection` shows about a source's provider connection. */
+export interface SourceConnectionSummary {
+  provider: SourceConnectionProvider;
+  status: SourceConnectionStatus;
+  environment: SourceConnectionEnvironment;
+  /** Recovery is on. */
+  reconcileEnabled: boolean;
+}
+
+/** The result of one recovery run (`SourceConnection.lastRun`). */
+export interface RecoveryRun {
+  startedAt: string;
+  finishedAt: string;
+  /** Events the provider listed as not delivered. */
+  found: number;
+  /** Events the source turned out to have received after all. */
+  alreadyReceived: number;
+  /**
+   * Events that reached the source: Stripe events Hookbase ingested, and earlier redeliveries or
+   * replays that have since arrived.
+   */
+  recovered: number;
+  /** Redeliveries (GitHub) and replays (Paddle) requested. */
+  requested: number;
+  /** Events given up on: 3 attempts failed, or the provider no longer has them. */
+  gaveUp: number;
+  /** There is more to scan; the next run is due within 2 minutes instead of 15. */
+  behind: boolean;
+  stoppedReason: RecoveryStoppedReason;
+  /** Stripe only, when set: the scan skipped events from before this time (past the lookback window). */
+  droppedBefore?: string;
+}
+
+/**
+ * A source's connection to its provider: the webhook Hookbase registered with the stored API key,
+ * and the state of recovery. The key itself is never returned, only `credentialHint`.
+ */
+export interface SourceConnection {
+  id: string;
+  provider: SourceConnectionProvider;
+  environment: SourceConnectionEnvironment;
+  status: SourceConnectionStatus;
+  /** The key's prefix and its last 4 characters, e.g. `rk_live_…a1b2`. */
+  credentialHint: string;
+  /** When the key expires, where the provider says (GitHub fine-grained tokens); null otherwise. */
+  credentialExpiresAt: string | null;
+  /**
+   * The provider account: `Stripe (live mode)`, the GitHub `owner/repo` or organization,
+   * `Paddle (sandbox)`. Null while a connect is pending.
+   */
+  accountLabel: string | null;
+  /** The provider's id for the webhook Hookbase created. Null until it is registered. */
+  remoteId: string | null;
+  /**
+   * The event types the webhook was registered with; `['*']` for every event. For Paddle, `*` is
+   * stored as the list of event names it stood for.
+   */
+  events: string[];
+  /**
+   * The source's settings before connect changed them. Disconnecting doesn't restore them. Null
+   * while a connect is pending.
+   */
+  priorSourceSettings: {
+    provider: string | null;
+    hadSigningSecret: boolean;
+    rejectInvalidSignatures: boolean | null;
+    dedupEnabled: boolean | null;
+    dedupStrategy: string | null;
+    dedupWindowHours: number | null;
+    dedupCustomHeader: string | null;
+  } | null;
+  /**
+   * GitHub only: where the webhook is. `kind: 'repo'` has `owner` and `repo`; `kind: 'org'` has
+   * `org`. Null for other providers.
+   */
+  githubTarget: {
+    kind: 'repo' | 'org' | (string & {});
+    owner?: string;
+    repo?: string;
+    org?: string;
+  } | null;
+  /** Recovery is on. On from connect; recovery runs only on Pro and Business plans. */
+  reconcileEnabled: boolean;
+  /** A recovery run (or a cleanup attempt) is in progress. */
+  running: boolean;
+  /**
+   * When recovery is next due. Null when recovery is off or the status is `pending` or
+   * `credential_invalid`.
+   */
+  nextRunAt: string | null;
+  lastRunAt: string | null;
+  /** The last recovery run's result. Null before the first run. */
+  lastRun: RecoveryRun | null;
+  /** Why the last run failed, while the status is `error` or `credential_invalid`. */
+  lastError: string | null;
+  consecutiveFailures: number;
+  /** Events recovery has got to the source since connect. */
+  recoveredTotal: number;
+  createdAt: string;
+  updatedAt: string;
+}
+
+/**
+ * `sources.connect()` input. The key goes to Hookbase only: it is stored encrypted, never
+ * returned, and never written to the SDK's debug log.
+ */
+export interface ConnectSourceInput {
+  /** Must match the source's provider when it has one. */
+  provider: SourceConnectionProvider;
+  /**
+   * The provider API key (1-300 characters). Its prefix sets the connection's environment.
+   * - Stripe: a restricted key (`rk_live_` or `rk_test_`) with Webhook Endpoints: Write and
+   *   Events: Read. A full secret key (`sk_...`) is refused.
+   * - GitHub: a fine-grained personal access token (`github_pat_`) limited to the repository or
+   *   organization, with Webhooks: Read and write.
+   * - Paddle: an API key (`pdl_live_apikey_` or `pdl_sdbx_apikey_`) with
+   *   `notification_setting.write` and `notification.write`.
+   */
+  credential: string;
+  /**
+   * Event types to subscribe the webhook to (1-300), in the provider's names: `invoice.paid`
+   * (Stripe), `pull_request` (GitHub), `transaction.completed` (Paddle). `['*']` alone, the
+   * default, subscribes to every event.
+   */
+  events?: string[];
+  /** GitHub only: `owner/repo`. Give this or `githubOrganization`, not both. */
+  githubRepository?: string;
+  /** GitHub only: an organization name, for a webhook on all its repositories. */
+  githubOrganization?: string;
+}
+
+/** What `sources.connect()` returns. */
+export interface ConnectSourceResult {
+  connection: SourceConnection;
+  /**
+   * Anything to fix at the provider or on the source: other webhooks that already deliver to this
+   * source (they sign with a different secret, so their deliveries now fail verification), or a
+   * Stripe source's IP allowlist, which would block recovered events.
+   */
+  warnings: string[];
+}
+
+/** `sources.updateConnection()` input: give `credential`, `reconcileEnabled`, or both. */
+export interface UpdateSourceConnectionInput {
+  /**
+   * A replacement API key for the same provider account and environment, with the permissions
+   * connect needs. Saving one sets the status back to `active` and schedules a recovery run.
+   */
+  credential?: string;
+  /** Turn recovery on or off. `true` needs a Pro or Business plan. */
+  reconcileEnabled?: boolean;
+}
+
+/** What `sources.disconnect()` returns. A provider failure doesn't fail the disconnect. */
+export interface DisconnectSourceResult {
+  success: boolean;
+  /** The provider's webhook is gone (or was already). */
+  remoteRemoved: boolean;
+  /**
+   * The webhook couldn't be removed now (the provider was unreachable or rate-limited, or a
+   * stalled connect is being cleaned up); Hookbase keeps trying in the background.
+   */
+  retrying: boolean;
+  /**
+   * What happened to the webhook when it wasn't removed, e.g. that it must be deleted at the
+   * provider. Null when it was removed.
+   */
+  message: string | null;
+}
+
+/** An event recovery found missing for a source (the recovery ledger). */
+export interface RecoveryItem {
+  /** The provider's event id: `evt_...` (Stripe), the delivery guid (GitHub), the event id (Paddle). */
+  providerEventId: string;
+  method: RecoveryMethod;
+  status: RecoveryItemStatus;
+  attempts: number;
+  /**
+   * The provider's id for the delivery (GitHub) or notification (Paddle) that was retried. Null
+   * for Stripe.
+   */
+  providerRef: string | null;
+  /** The Hookbase event it arrived as, when known. */
+  eventId: string | null;
+  firstSeenAt: string;
+  lastAttemptAt: string | null;
+  recoveredAt: string | null;
+}
+
+export interface ListRecoveryItemsParams {
+  /** Only items with this status. Omit for all. */
+  status?: RecoveryItemStatus;
+  /** 1 to 100. The API defaults to 50. */
+  limit?: number;
+}
+
+/** How connected-source recovery got an event to its source (`EventDetail.recovery`). */
+export interface EventRecovery {
+  method: RecoveryMethod;
+  recoveredAt: string;
 }
 
 export interface CreateSourceInput {
@@ -1913,6 +2179,11 @@ export interface EventDetail {
   /** True when the source does not store payloads. */
   transient: boolean;
   deliveries: Delivery[];
+  /**
+   * Set when the provider had failed to deliver the event and connected-source recovery got it to
+   * the source; otherwise null.
+   */
+  recovery?: EventRecovery | null;
 }
 
 /** A known failure pattern a failed delivery matched (`EventDebugDelivery.patternHints`). */
@@ -1995,6 +2266,11 @@ export interface EventDebugInfo {
     receivedAt: string;
     /** `unsigned` when the sender attached no signature at all (as opposed to a wrong one). */
     signatureIssue: 'unsigned' | null;
+    /**
+     * Set when the provider had failed to deliver the event and connected-source recovery got it
+     * to the source; otherwise null.
+     */
+    recovery?: EventRecovery | null;
     /** @deprecated Never sent here; read `request.headers`. */
     headers?: Record<string, string>;
     /** @deprecated Never sent here; read the top-level `payload`. */

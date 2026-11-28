@@ -1,5 +1,15 @@
 import type { CursorPaginatedResponse, RequestOptions } from '../types';
 
+/**
+ * Internal, not exported from the package: a request option that stops retries after an
+ * ambiguous failure (a timeout, a dropped connection or a 5xx), where the first attempt may have
+ * gone through. A 429 and a refused connection are still retried, since nothing ran.
+ *
+ * `RequestOptions.retries: 0` is not a substitute: it also turns off the 429 retry. A symbol key
+ * keeps it out of reach of callers of `request()`.
+ */
+export const NO_AMBIGUOUS_RETRY: unique symbol = Symbol('hookbase.noAmbiguousRetry');
+
 export interface ApiClient {
   request<T>(
     method: string,
@@ -8,6 +18,7 @@ export interface ApiClient {
       body?: unknown;
       query?: Record<string, string | number | boolean | undefined>;
       requestOptions?: RequestOptions;
+      [NO_AMBIGUOUS_RETRY]?: boolean;
     }
   ): Promise<T>;
 }

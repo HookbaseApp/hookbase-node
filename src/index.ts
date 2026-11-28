@@ -122,6 +122,24 @@ export type {
   UpdateSourceInput,
   ListSourcesParams,
 
+  // Source connections (inbound)
+  SourceConnectionProvider,
+  SourceConnectionEnvironment,
+  SourceConnectionStatus,
+  SourceConnectionSummary,
+  SourceConnection,
+  ConnectSourceInput,
+  ConnectSourceResult,
+  UpdateSourceConnectionInput,
+  DisconnectSourceResult,
+  RecoveryMethod,
+  RecoveryItemStatus,
+  RecoveryStoppedReason,
+  RecoveryRun,
+  RecoveryItem,
+  ListRecoveryItemsParams,
+  EventRecovery,
+
   // Provider catalog
   ProviderSecretSource,
   ProviderSignatureKind,
