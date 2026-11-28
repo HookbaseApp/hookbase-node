@@ -51,7 +51,7 @@ const hookbase = new Hookbase({
   baseUrl: 'https://api.hookbase.app', // Optional
   timeout: 30000, // Optional: 30 seconds
   retries: 3, // Optional: retry count
-  debug: false, // Optional: enable logging
+  debug: false, // Optional: log each request (secrets in the body are redacted)
 });
 
 // Option 2: Factory function
@@ -349,6 +349,41 @@ await hookbase.sources.create({
 });
 ```
 
+### Connected sources (inbound)
+
+Connect a Stripe, GitHub or Paddle source with a least-privilege API key. Hookbase registers the
+webhook at the provider, takes its signing secret, and recovers events the provider failed to
+deliver (recovery runs on Pro and Business plans). The key is stored encrypted and never returned,
+and debug logging redacts it.
+
+```typescript
+const { connection, warnings } = await hookbase.sources.connect('stripe', {
+  provider: 'stripe',
+  credential: process.env.STRIPE_RESTRICTED_KEY!, // rk_live_/rk_test_: Webhook Endpoints write, Events read
+  events: ['checkout.session.completed', 'invoice.paid'], // omit for every event
+});
+// GitHub: githubRepository: 'owner/repo' or githubOrganization: 'org'
+
+const current = await hookbase.sources.getConnection('stripe'); // null when not connected
+await hookbase.sources.updateConnection('stripe', { credential: 'rk_live_...' }); // replace the key
+await hookbase.sources.updateConnection('stripe', { reconcileEnabled: false }); // recovery off
+
+await hookbase.sources.runRecovery('stripe'); // { queued: true }; read getConnection().lastRun
+const gaveUp = await hookbase.sources.listRecoveryItems('stripe', { status: 'gave_up', limit: 20 });
+
+const { remoteRemoved, message } = await hookbase.sources.disconnect('stripe');
+```
+
+`Source.connection` summarises the connection on `sources.get()` and `list()`, and
+`events.get()` sets `recovery` on an event that recovery delivered. Errors keep the API's `code`
+(`INVALID_CREDENTIAL`, `PROVIDER_CREDENTIAL_INVALID`, `PROVIDER_PERMISSION_DENIED`,
+`CONNECTION_CONFLICT`, `RATE_LIMITED`, ...); a refused `runRecovery()` is a 409 with `code`
+`RECONCILE_REFUSED` and a `reason` such as `too_soon`.
+
+`connect()`, and `updateConnection()` with a `credential`, are not retried after a timeout, 5xx or
+dropped connection: the first attempt may have registered the webhook. After one of those, or a
+503 `CONNECT_OUTCOME_UNKNOWN`, call `getConnection()` to see whether it went through.
+
 ### Destinations (inbound)
 
 Every `http` destination signs its deliveries with a `whsec_` secret (Standard Webhooks headers), so
@@ -571,7 +606,8 @@ try {
   event with an idempotency key: `messages.send()` (it always sends one), or `POST /api/send-event`
   or `POST /v1/events` through `request()` with an `idempotencyKey`. Every other POST (rotations,
   replays, tests, creates) ignores the key, so it is not retried on these even when you pass a key
-  or `retries`, since the first attempt may have run. A POST whose connection was refused is
+  or `retries`, since the first attempt may have run. The same goes for `sources.connect()`, and
+  `sources.updateConnection()` with a `credential`. A request whose connection was refused is
   retried.
 - **Other 4xx** are never retried. A request cancelled with `signal` is not retried.
 
@@ -613,6 +649,22 @@ import type {
   HookbaseClientOptions,
 } from '@hookbase/sdk';
 ```
+
+## Upgrading to 4.3
+
+New in 4.3:
+
+- Connected sources: `sources.getConnection()`, `connect()`, `updateConnection()`, `disconnect()`,
+  `runRecovery()` and `listRecoveryItems()`, with `Source.connection`, `EventDetail.recovery` and
+  the debug event's `recovery`.
+- `HookbaseApiError.reason` and `HookbaseApiError.retryAfter` carry the error body's `reason` and
+  `retryAfter` when it has them. A `HookbaseRateLimitError` without a `Retry-After` header (which
+  browsers hide unless CORS exposes it) takes `retryAfter` from the body.
+
+Behaviour changes:
+
+- Debug logging redacts secrets in request bodies (`credential`, `signingSecret`, `verifyToken`,
+  `authConfig`, access keys, `Authorization` and API-key headers). It used to print them in full.
 
 ## Upgrading to 4.2
 

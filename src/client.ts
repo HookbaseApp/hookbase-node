@@ -1,5 +1,6 @@
 import type { HookbaseClientOptions, RequestOptions } from './types';
-import type { ApiClient } from './resources/base';
+import { NO_AMBIGUOUS_RETRY, type ApiClient } from './resources/base';
+import { stringifyRedacted } from './redact';
 import {
   ApplicationsResource,
   EndpointsResource,
@@ -34,6 +35,7 @@ import {
   extractErrorCode,
   extractErrorDetails,
   extractErrorMessage,
+  extractRetryAfter,
   extractValidationErrors,
 } from './errors';
 
@@ -43,7 +45,7 @@ const DEFAULT_RETRIES = 3;
 // Must match the version in package.json; version-sync.test.ts fails if it drifts. It rode at
 // 2.1.0 through the 2.x and 3.0 releases, so every User-Agent those published reported the
 // wrong SDK version to the API.
-const SDK_VERSION = '4.2.1';
+const SDK_VERSION = '4.3.0';
 
 /**
  * Hookbase API client
@@ -171,6 +173,7 @@ export class Hookbase implements ApiClient {
       body?: unknown;
       query?: Record<string, string | number | boolean | undefined>;
       requestOptions?: RequestOptions;
+      [NO_AMBIGUOUS_RETRY]?: boolean;
     }
   ): Promise<T> {
     const timeout = options?.requestOptions?.timeout ?? this.timeout;
@@ -180,9 +183,12 @@ export class Hookbase implements ApiClient {
     // second send). Only the API's deduplication makes that safe, and it deduplicates on
     // `Idempotency-Key` only when sending an event. Any other POST ignores the key, so a key there
     // does not make it retryable. Neither does passing `retries`. A 429 is still retried: the
-    // API refused it, so nothing ran.
+    // API refused it, so nothing ran. Some PUTs and PATCHes are no safer (a repeated
+    // `sources.connect()` can register a second webhook at the provider); their resource methods
+    // set NO_AMBIGUOUS_RETRY.
     const retryAmbiguousFailures =
-      method.toUpperCase() !== 'POST' || (!!idempotencyKey?.trim() && deduplicatedPost(path));
+      !options?.[NO_AMBIGUOUS_RETRY] &&
+      (method.toUpperCase() !== 'POST' || (!!idempotencyKey?.trim() && deduplicatedPost(path)));
     // A negative count skipped the loop entirely and threw `undefined` without sending anything.
     const retries = Math.max(0, options?.requestOptions?.retries ?? this.retries);
     const signal = options?.requestOptions?.signal;
@@ -217,11 +223,12 @@ export class Hookbase implements ApiClient {
       headers['Idempotency-Key'] = idempotencyKey;
     }
 
-    // Debug logging
+    // Debug logging. The body's secrets (a provider credential, signing secrets, destination
+    // auth) are redacted: this log used to print them in full.
     if (this.debug) {
       console.log(`[Hookbase] ${method} ${url}`);
       if (options?.body) {
-        console.log('[Hookbase] Body:', JSON.stringify(options.body, null, 2));
+        console.log('[Hookbase] Body:', stringifyRedacted(options.body));
       }
     }
 
@@ -370,7 +377,8 @@ export class Hookbase implements ApiClient {
             extractErrorMessage(errorBody, 'Authentication failed'),
             requestId,
             extractErrorCode(errorBody, 'authentication_error'),
-            extractErrorDetails(errorBody)
+            extractErrorDetails(errorBody),
+            errorBody
           );
 
         case 403:
@@ -378,7 +386,8 @@ export class Hookbase implements ApiClient {
             extractErrorMessage(errorBody, 'Access forbidden'),
             requestId,
             extractErrorCode(errorBody, 'forbidden'),
-            extractErrorDetails(errorBody)
+            extractErrorDetails(errorBody),
+            errorBody
           );
 
         case 404:
@@ -386,7 +395,8 @@ export class Hookbase implements ApiClient {
             extractErrorMessage(errorBody, 'Resource not found'),
             requestId,
             extractErrorCode(errorBody, 'not_found'),
-            extractErrorDetails(errorBody)
+            extractErrorDetails(errorBody),
+            errorBody
           );
 
         case 400:
@@ -397,18 +407,25 @@ export class Hookbase implements ApiClient {
             extractValidationErrors(errorBody),
             response.status,
             extractErrorCode(errorBody, 'validation_error'),
-            extractErrorDetails(errorBody)
+            extractErrorDetails(errorBody),
+            errorBody
           );
 
-        case 429:
-          const retryAfter = parseRetryAfter(response.headers.get('retry-after'));
+        case 429: {
+          // Browsers hide Retry-After unless CORS exposes it, so some routes repeat it in the body
+          // (`retryAfter`, in seconds). The header wins when both are there.
+          const header = response.headers.get('retry-after');
+          const retryAfter =
+            header == null ? (extractRetryAfter(errorBody) ?? parseRetryAfter(null)) : parseRetryAfter(header);
           throw new HookbaseRateLimitError(
             extractErrorMessage(errorBody, 'Rate limit exceeded'),
             retryAfter,
             requestId,
             extractErrorCode(errorBody, 'rate_limit_exceeded'),
-            extractErrorDetails(errorBody)
+            extractErrorDetails(errorBody),
+            errorBody
           );
+        }
 
         default:
           throw HookbaseApiError.fromResponse(response.status, errorBody, requestId);

@@ -13,6 +13,10 @@ export interface ApiErrorBody {
   message?: string;
   code?: string;
   details?: Record<string, unknown>;
+  /** Why the request was refused, alongside `code` (`RECONCILE_REFUSED` sends `too_soon`, ...). */
+  reason?: string;
+  /** Seconds to wait before trying again, where the API repeats `Retry-After` in the body. */
+  retryAfter?: number;
 }
 
 export function extractErrorMessage(body: ApiErrorBody, fallback: string): string {
@@ -31,6 +35,17 @@ export function extractErrorCode(body: ApiErrorBody, fallback: string): string {
 export function extractErrorDetails(body: ApiErrorBody): Record<string, unknown> | undefined {
   if (body.error && typeof body.error === 'object' && body.error.details) return body.error.details;
   return body.details;
+}
+
+/** The body's `reason`, when it is a non-empty string. */
+export function extractErrorReason(body: ApiErrorBody | undefined): string | undefined {
+  return typeof body?.reason === 'string' && body.reason ? body.reason : undefined;
+}
+
+/** The body's `retryAfter` in seconds, when it is a non-negative number. */
+export function extractRetryAfter(body: ApiErrorBody | undefined): number | undefined {
+  const value = body?.retryAfter;
+  return typeof value === 'number' && Number.isFinite(value) && value >= 0 ? Math.ceil(value) : undefined;
 }
 
 /**
@@ -67,13 +82,27 @@ export class HookbaseApiError extends HookbaseError {
   public readonly code: string;
   public readonly requestId?: string;
   public readonly details?: Record<string, unknown>;
+  /**
+   * The API's `reason`, when the body has one: a 409 `RECONCILE_REFUSED` from
+   * `sources.runRecovery()` says `pending`, `credential_invalid`, `disabled`, `running` or
+   * `too_soon`.
+   */
+  public readonly reason?: string;
+  /**
+   * Seconds to wait before trying again, from the body's `retryAfter` (connect's `RATE_LIMITED`
+   * and `PROVIDER_RATE_LIMITED`). On a {@link HookbaseRateLimitError} it is always set, from the
+   * `Retry-After` header first.
+   */
+  public readonly retryAfter?: number;
 
   constructor(
     message: string,
     status: number,
     code: string,
     requestId?: string,
-    details?: Record<string, unknown>
+    details?: Record<string, unknown>,
+    /** The parsed error body, for the fields above. */
+    body?: ApiErrorBody
   ) {
     super(message);
     this.name = 'HookbaseApiError';
@@ -81,6 +110,8 @@ export class HookbaseApiError extends HookbaseError {
     this.code = code;
     this.requestId = requestId;
     this.details = details;
+    this.reason = extractErrorReason(body);
+    this.retryAfter = extractRetryAfter(body);
     Object.setPrototypeOf(this, HookbaseApiError.prototype);
   }
 
@@ -94,7 +125,8 @@ export class HookbaseApiError extends HookbaseError {
       status,
       extractErrorCode(body, 'unknown_error'),
       requestId,
-      extractErrorDetails(body)
+      extractErrorDetails(body),
+      body
     );
   }
 }
@@ -108,9 +140,10 @@ export class HookbaseAuthenticationError extends HookbaseApiError {
     requestId?: string,
     /** The API's own code when it sent one. */
     code: string = 'authentication_error',
-    details?: Record<string, unknown>
+    details?: Record<string, unknown>,
+    body?: ApiErrorBody
   ) {
-    super(message, 401, code, requestId, details);
+    super(message, 401, code, requestId, details, body);
     this.name = 'HookbaseAuthenticationError';
     Object.setPrototypeOf(this, HookbaseAuthenticationError.prototype);
   }
@@ -128,9 +161,10 @@ export class HookbaseForbiddenError extends HookbaseApiError {
      * `FEATURE_DISABLED` or `PLAN_REQUIRED`.
      */
     code: string = 'forbidden',
-    details?: Record<string, unknown>
+    details?: Record<string, unknown>,
+    body?: ApiErrorBody
   ) {
-    super(message, 403, code, requestId, details);
+    super(message, 403, code, requestId, details, body);
     this.name = 'HookbaseForbiddenError';
     Object.setPrototypeOf(this, HookbaseForbiddenError.prototype);
   }
@@ -145,9 +179,10 @@ export class HookbaseNotFoundError extends HookbaseApiError {
     requestId?: string,
     /** The API's own code when it sent one. */
     code: string = 'not_found',
-    details?: Record<string, unknown>
+    details?: Record<string, unknown>,
+    body?: ApiErrorBody
   ) {
-    super(message, 404, code, requestId, details);
+    super(message, 404, code, requestId, details, body);
     this.name = 'HookbaseNotFoundError';
     Object.setPrototypeOf(this, HookbaseNotFoundError.prototype);
   }
@@ -167,9 +202,10 @@ export class HookbaseValidationError extends HookbaseApiError {
     status: number = 400,
     /** The API's own code when it sent one. */
     code: string = 'validation_error',
-    details?: Record<string, unknown>
+    details?: Record<string, unknown>,
+    body?: ApiErrorBody
   ) {
-    super(message, status, code, requestId, { ...details, validationErrors });
+    super(message, status, code, requestId, { ...details, validationErrors }, body);
     this.name = 'HookbaseValidationError';
     this.validationErrors = validationErrors;
     Object.setPrototypeOf(this, HookbaseValidationError.prototype);
@@ -180,7 +216,7 @@ export class HookbaseValidationError extends HookbaseApiError {
  * Error thrown when rate limit is exceeded
  */
 export class HookbaseRateLimitError extends HookbaseApiError {
-  public readonly retryAfter: number;
+  declare public readonly retryAfter: number;
 
   constructor(
     message: string = 'Rate limit exceeded',
@@ -188,9 +224,10 @@ export class HookbaseRateLimitError extends HookbaseApiError {
     requestId?: string,
     /** The API's own code when it sent one. */
     code: string = 'rate_limit_exceeded',
-    details?: Record<string, unknown>
+    details?: Record<string, unknown>,
+    body?: ApiErrorBody
   ) {
-    super(message, 429, code, requestId, { ...details, retryAfter });
+    super(message, 429, code, requestId, { ...details, retryAfter }, body);
     this.name = 'HookbaseRateLimitError';
     this.retryAfter = retryAfter;
     Object.setPrototypeOf(this, HookbaseRateLimitError.prototype);
