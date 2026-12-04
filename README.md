@@ -317,7 +317,8 @@ const stripe = await hookbase.sources.create({
   name: 'Stripe',
   slug: 'stripe',
   provider: 'stripe',
-  signingSecret: 'whsec_...', // vendor-issued: required, format-checked
+  // Vendor-issued: paste it. Left out, the source is created awaiting it (awaitingSigningSecret)
+  signingSecret: 'whsec_...',
 });
 
 // 'operator' and 'either' (jira, bitbucket...) providers: omit signingSecret and the created
