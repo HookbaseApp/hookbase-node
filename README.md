@@ -317,8 +317,14 @@ const stripe = await hookbase.sources.create({
   name: 'Stripe',
   slug: 'stripe',
   provider: 'stripe',
-  signingSecret: 'whsec_...', // vendor-issued: required, format-checked
+  // Vendor-issued: paste it. Left out, the source is created awaiting it (awaitingSigningSecret)
+  signingSecret: 'whsec_...',
 });
+
+// 'operator' and 'either' (jira, bitbucket...) providers: omit signingSecret and the created
+// source returns a generated one, once, to paste into the vendor ('either' also takes the vendor's)
+const jira = await hookbase.sources.create({ name: 'Jira', slug: 'jira', provider: 'jira' });
+console.log(jira.signingSecret);
 
 // Providers that verify with no secret (wise, aws-sns) return signingSecret: null
 const wise = await hookbase.sources.create({ name: 'Wise', slug: 'wise', provider: 'wise' });
