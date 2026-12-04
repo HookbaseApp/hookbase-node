@@ -8,9 +8,12 @@ import type {
   CircuitStatusInfo,
   CircuitResetResult,
   CircuitBreakerConfig,
+  CursorPaginatedResponse,
+  ListShadowDeliveriesParams,
   PaginatedResponse,
   RequestOptions,
   ImportResult,
+  ShadowDelivery,
 } from '../types';
 
 /**
@@ -77,7 +80,9 @@ export class RoutesResource extends BaseResource {
   }
 
   /**
-   * Create a new route
+   * Create a new route. A route to a shadow destination is a shadow route (`mode: 'shadow'`): it
+   * takes a `sampleRate` (default 1) and copies that share of matching events instead of
+   * delivering them.
    */
   async create(
     data: CreateRouteInput,
@@ -93,7 +98,8 @@ export class RoutesResource extends BaseResource {
   }
 
   /**
-   * Update a route
+   * Update a route. `sampleRate` is sent only when you set it, and only a shadow route takes it.
+   * A route can't move between a live and a shadow destination (409 `ROUTE_PURPOSE_CONFLICT`).
    */
   async update(
     id: string,
@@ -212,5 +218,63 @@ export class RoutesResource extends BaseResource {
       `/api/routes/${encodeURIComponent(routeId)}/circuit-config`,
       { body: config, requestOptions: options }
     );
+  }
+
+  /**
+   * A shadow route's copy log, newest first, one page at a time. Pass the returned `cursor` back
+   * in as `{ cursor }` for the next page; it is null on the last page.
+   *
+   * A shadow route (`mode: 'shadow'`) sends sampled, scrubbed copies of matching events instead of
+   * deliveries, and this log is their only record. A live route's log is empty. 404 for an unknown
+   * route, and 400 `INVALID_CURSOR` for a cursor the API didn't issue.
+   *
+   * `error` and `responseExcerpt` are text from the receiving server: don't log them.
+   */
+  async listShadowDeliveries(
+    routeId: string,
+    params: ListShadowDeliveriesParams = {},
+    options?: RequestOptions
+  ): Promise<CursorPaginatedResponse<ShadowDelivery>> {
+    const query = this.buildQuery(params);
+    const response = await this.client.request<{
+      shadowDeliveries?: ShadowDelivery[];
+      nextCursor?: string | null;
+    }>('GET', `/api/routes/${encodeURIComponent(routeId)}/shadow-deliveries`, {
+      query,
+      requestOptions: options,
+    });
+    const data = response.shadowDeliveries ?? [];
+    const cursor = response.nextCursor ?? null;
+    return {
+      data,
+      total: data.length,
+      limit: typeof query.limit === 'number' ? query.limit : 50,
+      offset: 0,
+      // The API sends a cursor whenever a page is full, so the page after it may be empty.
+      hasMore: cursor !== null,
+      cursor,
+    };
+  }
+
+  /**
+   * Async iterator over a shadow route's whole copy log, newest first, following the cursor until
+   * the last page. Starts from `params.cursor` when one is given. Fetches 100 entries a request
+   * unless `params.limit` says otherwise.
+   */
+  async *listAllShadowDeliveries(
+    routeId: string,
+    params: ListShadowDeliveriesParams = {},
+    options?: RequestOptions
+  ): AsyncGenerator<ShadowDelivery> {
+    let cursor = params.cursor;
+    const limit = params.limit ?? 100;
+    for (;;) {
+      const page = await this.listShadowDeliveries(routeId, { limit, cursor }, options);
+      for (const item of page.data) {
+        yield item;
+      }
+      if (!page.hasMore || page.cursor === null) return;
+      cursor = page.cursor;
+    }
   }
 }

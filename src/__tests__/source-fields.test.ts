@@ -24,14 +24,14 @@ const CREATE_FIELDS = [
   'name', 'slug', 'provider', 'description', 'signingSecret', 'verifyToken', 'rejectInvalidSignatures',
   'rateLimitPerMinute', 'ipFilterMode', 'ipAllowlist', 'ipDenylist', 'encryptFields',
   'maskFields', 'dedupEnabled', 'dedupStrategy', 'dedupWindowHours', 'dedupCustomHeader',
-  'transientMode', 'allowedMethods', 'catalogProvider',
+  'transientMode', 'allowedMethods', 'catalogProvider', 'verificationMethod', 'verificationHeader',
 ] as const;
 
 const UPDATE_FIELDS = [
   'name', 'description', 'provider', 'isActive', 'signingSecret', 'verifyToken', 'rejectInvalidSignatures',
   'rateLimitPerMinute', 'ipFilterMode', 'ipAllowlist', 'ipDenylist', 'encryptFields',
   'maskFields', 'dedupEnabled', 'dedupStrategy', 'dedupWindowHours', 'dedupCustomHeader',
-  'transientMode', 'allowedMethods',
+  'transientMode', 'allowedMethods', 'verificationMethod', 'verificationHeader',
 ] as const;
 
 // Interfaces are erased at runtime, so the check has to be a type-level one: these objects are
@@ -57,6 +57,8 @@ const FULL_CREATE: Required<{ [K in typeof CREATE_FIELDS[number]]: CreateSourceI
   transientMode: false,
   allowedMethods: ['POST'],
   catalogProvider: 'stripe',
+  verificationMethod: 'header',
+  verificationHeader: 'X-Webhook-Token',
 };
 
 const FULL_UPDATE: Required<{ [K in typeof UPDATE_FIELDS[number]]: UpdateSourceInput[K] }> = {
@@ -79,6 +81,8 @@ const FULL_UPDATE: Required<{ [K in typeof UPDATE_FIELDS[number]]: UpdateSourceI
   dedupCustomHeader: null,
   transientMode: false,
   allowedMethods: [],
+  verificationMethod: 'bearer',
+  verificationHeader: null,
 };
 
 describe('the fields this SDK sends are the fields the API accepts', () => {

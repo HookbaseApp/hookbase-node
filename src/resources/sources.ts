@@ -86,7 +86,8 @@ export class SourcesResource extends BaseResource {
   }
 
   /**
-   * Create a new source
+   * Create a new source. With `verificationMethod` `bearer`, `basic` or `header`, it checks a
+   * static credential (its `signingSecret`) instead of the provider's signature.
    */
   async create(
     data: CreateSourceInput,
@@ -102,7 +103,7 @@ export class SourcesResource extends BaseResource {
   }
 
   /**
-   * Update a source
+   * Update a source. `verificationHeader: null` clears the header; fields left unset are not sent.
    */
   async update(
     id: string,
