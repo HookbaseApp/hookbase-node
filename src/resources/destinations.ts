@@ -88,6 +88,9 @@ export class DestinationsResource extends BaseResource {
    *
    * An `http` destination comes back with `signingSecret`, the `whsec_` secret its deliveries are
    * signed with, in full this once (`revealSecret` shows it again). Null for other types.
+   *
+   * `purpose: 'shadow'` makes a shadow destination, which gets sampled, scrubbed copies of the
+   * events its routes match instead of deliveries (Pro and Business plans).
    */
   async create(
     data: CreateDestinationInput,
@@ -105,7 +108,8 @@ export class DestinationsResource extends BaseResource {
   }
 
   /**
-   * Update a destination
+   * Update a destination. Its `purpose` can't change: it is sent only when you set it, and the API
+   * answers a different one with 409 `PURPOSE_IMMUTABLE`.
    */
   async update(
     id: string,

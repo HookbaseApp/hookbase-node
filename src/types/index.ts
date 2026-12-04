@@ -1044,6 +1044,21 @@ export type DedupStrategy = 'auto' | 'provider_id' | 'payload_hash' | 'idempoten
 export type IpFilterMode = 'none' | 'allowlist' | 'denylist' | 'both';
 
 /**
+ * How a source checks the requests it receives (header auth, API migration 0154):
+ *
+ * - `signature`: the provider's own signature scheme. The default, and what a source the API has
+ *   no method for reads as.
+ * - `bearer`: `Authorization: Bearer <token>`.
+ * - `basic`: HTTP Basic auth (`Authorization: Basic <base64(username:password)>`).
+ * - `header`: `<verificationHeader>: <token>`, a header you name.
+ *
+ * For the last three the credential is the source's `signingSecret`, revealed and rotated like a
+ * signing secret. Any other string is allowed so a method added later still reads; the API answers
+ * an unknown one with a 400.
+ */
+export type SourceVerificationMethod = 'signature' | 'bearer' | 'basic' | 'header' | (string & {});
+
+/**
  * A source as the API returns it.
  *
  * The signing secret is never included: GET and PATCH responses carry `hasSigningSecret` and the
@@ -1081,6 +1096,13 @@ export interface Source {
   /** Reject events whose signature fails verification. Defaults to false: a failing event is
    *  flagged with `signatureValid: false` and delivered anyway. */
   rejectInvalidSignatures: boolean;
+  /**
+   * How requests are checked: the provider's `signature`, or a static credential in a header
+   * (`bearer`, `basic` or `header`), which is the source's signing secret.
+   */
+  verificationMethod: SourceVerificationMethod;
+  /** The header a `header` source reads its token from, stored lowercase. Null for every other method. */
+  verificationHeader: string | null;
   rateLimitPerMinute: number | null;
   isActive: boolean;
   customDomainId: string | null;
@@ -1424,12 +1446,30 @@ export interface CreateSourceInput {
    * - `operator`: omit it and the API generates one, returned once on the created source.
    * - `public_key`: the vendor's public key (PEM or base64).
    * - `built_in` (`wise`, `wise-sandbox`, `aws-sns`): send nothing; any secret is a 400.
+   *
+   * With a `verificationMethod` other than `signature` it is the credential instead: the token
+   * (`bearer`, `header`), or `username:password` or its base64 (`basic`). Omit it and the API
+   * generates one, returned once on the created source.
    */
   signingSecret?: string;
   /** Meta providers (`whatsapp`) only; a 400 for any other. Omit it and the API generates one. */
   verifyToken?: string;
-  /** Reject events whose signature fails verification. Defaults to false. */
+  /**
+   * Reject events whose signature fails verification. Defaults to false, or to true with a
+   * `verificationMethod` other than `signature`.
+   */
   rejectInvalidSignatures?: boolean;
+  /**
+   * How requests are checked; `signature` (the provider's scheme) when omitted. `bearer`, `basic`
+   * and `header` check `signingSecret` as a static credential instead. Not for providers verified
+   * with a key they publish (`wise`, `wise-sandbox`, `aws-sns`): the API answers 400.
+   */
+  verificationMethod?: SourceVerificationMethod;
+  /**
+   * The header a `header` source reads its token from, such as `X-Webhook-Token` (stored
+   * lowercase). Required with `verificationMethod: 'header'` and refused with any other method.
+   */
+  verificationHeader?: string | null;
   rateLimitPerMinute?: number | null;
   ipFilterMode?: IpFilterMode;
   ipAllowlist?: string[];
@@ -1455,11 +1495,26 @@ export interface UpdateSourceInput {
   description?: string | null;
   provider?: SourceProvider | null;
   isActive?: boolean;
-  /** `null` removes the secret. */
+  /**
+   * `null` removes the secret, except on a source with a `verificationMethod` other than
+   * `signature`, which always needs its credential (400).
+   */
   signingSecret?: string | null;
   /** Meta providers (`whatsapp`) only. `''` or `null` generates a fresh one. */
   verifyToken?: string | null;
   rejectInvalidSignatures?: boolean;
+  /**
+   * Change how requests are checked. Moving between `signature` and a header method, or into or
+   * out of `basic`, needs the new credential as `signingSecret` in the same update (on the way back
+   * to `signature`, the provider's own secret); `bearer` and `header` share a token, so moving
+   * between them keeps it. Moving off `header` clears `verificationHeader`.
+   */
+  verificationMethod?: SourceVerificationMethod;
+  /**
+   * The header a `header` source reads its token from. Needed when switching to `header` unless
+   * the source already has one; refused with any other method. `null` clears it.
+   */
+  verificationHeader?: string | null;
   rateLimitPerMinute?: number | null;
   ipFilterMode?: IpFilterMode;
   ipAllowlist?: string[] | null;
@@ -1610,6 +1665,18 @@ export type DestinationType =
   | 'oci_queue'
   | 'bridge';
 
+/**
+ * What a destination is for, set on create and never changed (shadow traffic, API migration 0153):
+ *
+ * - `live`: it gets deliveries. The default.
+ * - `shadow`: it gets sampled copies of the events its routes match, with personal data replaced
+ *   by fakes, and never a production delivery. For a tunnel or a preview deployment. A route's
+ *   `mode` is its destination's purpose.
+ *
+ * Any other string is allowed so a purpose added later still reads.
+ */
+export type DestinationPurpose = 'live' | 'shadow' | (string & {});
+
 export interface S3Config {
   bucket: string;
   region: string;
@@ -1720,6 +1787,11 @@ export interface Destination {
   isActive: boolean;
   useStaticIp: boolean;
   /**
+   * `live`, or `shadow` for a destination that gets sampled, scrubbed copies instead of
+   * deliveries. Set on create and never changed.
+   */
+  purpose: DestinationPurpose;
+  /**
    * Whether the destination has a signing secret. Every `http` destination has one: each delivery
    * is signed with it (Standard Webhooks headers), so the receiver can check it came from Hookbase.
    * See `destinations.revealSecret()` and `rotateSecret()`.
@@ -1824,6 +1896,17 @@ export interface CreateDestinationInput {
   useStaticIp?: boolean;
   batchSize?: number;
   batchWindowSeconds?: number;
+  /**
+   * `shadow` makes a shadow destination: its routes send it sampled copies of matching events,
+   * with personal data replaced by fakes, instead of deliveries. Omit it for a live destination.
+   * It can't be changed later.
+   *
+   * A shadow destination must be `type: 'http'` (400 `SHADOW_DESTINATION_HTTP_ONLY`), can't use
+   * a static IP (400 `SHADOW_STATIC_IP_UNSUPPORTED`), and its URL must be an external host or one
+   * of the organization's own tunnel URLs, `.../t/<subdomain>...` (400 `SHADOW_URL_REFUSED`,
+   * `SHADOW_TUNNEL_NOT_FOUND`). Pro and Business plans (403 `FEATURE_DISABLED` otherwise).
+   */
+  purpose?: DestinationPurpose;
 
   /** @deprecated Never accepted by the API and no longer sent; destinations have no description column. */
   description?: string;
@@ -1868,6 +1951,11 @@ export interface UpdateDestinationInput {
   useStaticIp?: boolean;
   batchSize?: number;
   batchWindowSeconds?: number;
+  /**
+   * A destination's purpose can't change. Sent only when you set it, as a check: the API accepts
+   * the destination's current purpose and answers any other with 409 `PURPOSE_IMMUTABLE`.
+   */
+  purpose?: DestinationPurpose;
 
   /** @deprecated Never accepted by the API and no longer sent; destinations have no description column. */
   description?: string;
@@ -1994,6 +2082,14 @@ export interface Route {
   heldCount?: number;
   /** Get only. True when there are more held deliveries than `heldCount` counted. */
   heldCountCapped?: boolean;
+  /**
+   * Read-only: the destination's purpose. A `shadow` route sends a sample of matching events to
+   * its shadow destination as scrubbed copies, logged by `routes.listShadowDeliveries()`, and
+   * makes no deliveries.
+   */
+  mode: DestinationPurpose;
+  /** A shadow route's share of matching events copied, 0.0001 to 1. Null on a live route. */
+  sampleRate: number | null;
   notifyOnFailure: boolean;
   notifyOnSuccess: boolean;
   notifyOnRecovery: boolean;
@@ -2044,6 +2140,18 @@ export interface CreateRouteInput {
    * once (reason `circuit_breaker_open`). See `Route.holdOnCircuitOpen` for where it applies.
    */
   holdOnCircuitOpen?: boolean;
+  /**
+   * Shadow routes only (a route to a destination with `purpose: 'shadow'`): the share of matching
+   * events copied, from 0.0001 (one in 10,000) to 1 (every event, the default). Kept in steps of
+   * 0.0001; other values are rounded to the nearest step. Sampling is deterministic per event and
+   * route. A route to a live destination refuses it (400 `SAMPLE_RATE_NOT_ALLOWED`), and a value
+   * out of range is a 400 `SAMPLE_RATE_INVALID`.
+   *
+   * A shadow route can't have failover destinations (400 `SHADOW_ROUTE_FAILOVER`), and a live
+   * route can't fail over to a shadow destination (400 `SHADOW_FAILOVER_NOT_ALLOWED`). Shadow routes
+   * need a Pro or Business plan (403 `FEATURE_DISABLED` otherwise).
+   */
+  sampleRate?: number;
 }
 
 export interface UpdateRouteInput {
@@ -2067,6 +2175,15 @@ export interface UpdateRouteInput {
   expectedResponse?: string | null;
   /** Hold deliveries while the circuit is open (see `CreateRouteInput.holdOnCircuitOpen`). */
   holdOnCircuitOpen?: boolean;
+  /**
+   * Shadow routes only: a new share of matching events copied, 0.0001 to 1. Omit it to leave the
+   * rate as it is. Raising it keeps every event the lower rate copied and adds more; lowering it
+   * keeps a subset. A live route refuses it (400 `SAMPLE_RATE_NOT_ALLOWED`).
+   *
+   * A route's mode never changes: a `destinationId` with the other purpose is a 409
+   * `ROUTE_PURPOSE_CONFLICT`.
+   */
+  sampleRate?: number;
 }
 
 export interface ListRoutesParams {
@@ -2078,6 +2195,105 @@ export interface ListRoutesParams {
   destinationId?: string;
   /** @deprecated The API does not filter on this; it is ignored and the full list comes back. */
   isActive?: boolean;
+}
+
+/**
+ * - `sending`: being prepared or sent.
+ * - `delivered`: the receiver answered 2xx.
+ * - `failed`: sent, and it failed (`reason` says how).
+ * - `skipped`: not sent (`reason` says why).
+ * - `unknown`: still `sending` an hour after it started, with no outcome recorded. It may or may
+ *   not have been sent, and is never resent.
+ *
+ * Any other string is allowed so a status added later still reads.
+ */
+export type ShadowDeliveryStatus =
+  | 'sending'
+  | 'delivered'
+  | 'failed'
+  | 'skipped'
+  | 'unknown'
+  | (string & {});
+
+/**
+ * Why a shadow copy was skipped or failed.
+ *
+ * Skipped: `expired` (its event was over 15 minutes old by its turn), `paused` (the route had a
+ * network error, timeout or 502-504 in the last 60 seconds), `route_unavailable`, `inactive`,
+ * `source_mismatch`, `url_refused`, `tunnel_unavailable`, `scrubber_unavailable`,
+ * `payload_unavailable`, `undecryptable`, `too_large` (over 256 KB), `redaction_failed`, `non_json`
+ * (only JSON objects and arrays are copied) and `transform_unavailable`.
+ *
+ * Failed: `transform_failed`, `destination_config`, `timeout` (10 seconds), `network_error` and
+ * `http_status` (`statusCode` outside 200-299; redirects are not followed).
+ *
+ * Any other string is allowed so a reason added later still reads.
+ */
+export type ShadowDeliveryReason =
+  | 'expired'
+  | 'paused'
+  | 'route_unavailable'
+  | 'inactive'
+  | 'source_mismatch'
+  | 'url_refused'
+  | 'tunnel_unavailable'
+  | 'scrubber_unavailable'
+  | 'payload_unavailable'
+  | 'undecryptable'
+  | 'too_large'
+  | 'redaction_failed'
+  | 'non_json'
+  | 'transform_unavailable'
+  | 'transform_failed'
+  | 'destination_config'
+  | 'timeout'
+  | 'network_error'
+  | 'http_status'
+  | (string & {});
+
+/**
+ * One sampled copy a shadow route sent, or tried to send, to its shadow destination
+ * (`routes.listShadowDeliveries()`). Copies never create deliveries, so this log is their only
+ * record. There is one entry per event that was in the route's sample and passed its filter and
+ * schema.
+ */
+export interface ShadowDelivery {
+  /** The copy's `webhook-id` and `X-Delivery-ID` are `shd_` followed by this. */
+  id: string;
+  eventId: string;
+  routeId: string;
+  /** The route's destination when the copy was made. */
+  destinationId: string;
+  status: ShadowDeliveryStatus;
+  /** Why it was skipped or failed; null for a copy delivered or still sending. */
+  reason: ShadowDeliveryReason | null;
+  /** The receiver's HTTP status, when it answered. */
+  statusCode: number | null;
+  latencyMs: number | null;
+  /**
+   * What went wrong, from the receiver or the route's transform. Untrusted text: treat it as data,
+   * and don't log it.
+   */
+  error: string | null;
+  /**
+   * Up to 2 KB of the receiver's response body. Untrusted text written by the receiving server:
+   * treat it as data, and don't log it.
+   */
+  responseExcerpt: string | null;
+  /** How many values in the payload were replaced with fakes. */
+  scrubbedValues: number | null;
+  createdAt: string;
+  completedAt: string | null;
+}
+
+export interface ListShadowDeliveriesParams {
+  /** 1 to 100. The API defaults to 50. */
+  limit?: number;
+  /**
+   * Opaque cursor from a previous page's `cursor` (the API's `nextCursor`). Pass it back verbatim
+   * to get the next page; one the API didn't issue is a 400 `INVALID_CURSOR`.
+   */
+  cursor?: string;
 }
 
 /** `GET /routes/:id/circuit-status`. The thresholds are the route's, or the API's defaults. */
@@ -2251,6 +2467,42 @@ export interface EventDebugDelivery {
   [key: string]: unknown;
 }
 
+/**
+ * How one of the source's routes treated the event (`EventDebugInfo.filterEvaluations`): one entry
+ * per route the source delivers to now.
+ */
+export interface EventDebugFilterEvaluation {
+  routeId: string;
+  routeName: string;
+  hasFilter: boolean;
+  /** The filter's verdict, condition by condition. Null without a filter, or when it couldn't be read. */
+  evaluation: {
+    conditions: Array<{
+      field: string;
+      operator: string;
+      value: unknown;
+      /** The value found at `field` in the payload. */
+      actualValue: unknown;
+      passed: boolean;
+    }>;
+    logic: 'AND' | 'OR';
+    passed: boolean;
+  } | null;
+  /** Set when the route's filter conditions couldn't be parsed. */
+  parseError?: string;
+  /** The route's mode: `shadow` for a route to a shadow destination, which copies a sample and makes no deliveries. */
+  mode: DestinationPurpose;
+  /** A shadow route's share of matching events copied, 0.0001 to 1. Null on a live route. */
+  sampleRate: number | null;
+  /**
+   * Shadow routes only: whether this event is in the route's sample at its current settings, and
+   * a sentence saying whether it gets a copy.
+   */
+  shadow?: { inSample: boolean; note: string };
+  /** Fields the API adds later still reach you; this also keeps `Record`-style reads compiling. */
+  [key: string]: unknown;
+}
+
 /** `GET /events/:id/debug`: everything needed to reproduce and diagnose one inbound event. */
 export interface EventDebugInfo {
   event: {
@@ -2285,7 +2537,8 @@ export interface EventDebugInfo {
   rawPayload: string;
   deliveries: EventDebugDelivery[];
   timing: Record<string, unknown>;
-  filterEvaluations: unknown[];
+  /** How each of the source's routes treated the event, including each route's `mode` and `sampleRate`. */
+  filterEvaluations: EventDebugFilterEvaluation[];
   recentConfigChanges: { sinceDays: number; entries: unknown[] };
   debug: { curlCommand: string | null };
   /**

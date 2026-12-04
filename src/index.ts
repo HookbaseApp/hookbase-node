@@ -116,6 +116,7 @@ export type {
   PendingVerification,
   DedupStrategy,
   IpFilterMode,
+  SourceVerificationMethod,
   Source,
   SourceWithSecret,
   CreateSourceInput,
@@ -156,6 +157,7 @@ export type {
   HttpMethod,
   AuthType,
   DestinationType,
+  DestinationPurpose,
   S3Config,
   R2Config,
   GCSConfig,
@@ -185,6 +187,12 @@ export type {
   CircuitStatusInfo,
   CircuitResetResult,
 
+  // Shadow traffic (inbound)
+  ShadowDelivery,
+  ShadowDeliveryStatus,
+  ShadowDeliveryReason,
+  ListShadowDeliveriesParams,
+
   // Events (inbound)
   InboundEventStatus,
   DeliveryStats,
@@ -192,6 +200,7 @@ export type {
   EventDetail,
   EventDebugInfo,
   EventDebugDelivery,
+  EventDebugFilterEvaluation,
   FailurePatternHint,
   ListEventsParams,
   ExportEventsParams,

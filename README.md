@@ -349,6 +349,33 @@ await hookbase.sources.create({
 });
 ```
 
+### Header auth on a source (inbound)
+
+A source can check a static credential in a header instead of its provider's signature, for senders
+that can't sign: `verificationMethod` is `'bearer'` (`Authorization: Bearer <token>`), `'basic'`
+(HTTP Basic, `username:password`), or `'header'` (a header you name in `verificationHeader`). The
+credential is the source's `signingSecret`: pass your own, or omit it and the API generates one,
+returned once on the created source. Header-auth sources reject requests without it by default.
+
+```typescript
+const orders = await hookbase.sources.create({
+  name: 'Orders',
+  slug: 'orders',
+  verificationMethod: 'header',
+  verificationHeader: 'X-Webhook-Token', // stored lowercase: reads back 'x-webhook-token'
+});
+console.log(orders.signingSecret); // the generated token, in this response only
+
+// bearer and header share a token, so moving between them keeps it; moving off header clears
+// verificationHeader. Moving to or from signature, or into or out of basic, needs signingSecret.
+await hookbase.sources.update(orders.id, { verificationMethod: 'bearer' });
+(await hookbase.sources.get(orders.id)).verificationHeader; // null
+```
+
+`verificationMethod` reads `'signature'` on every other source. Providers verified with a key they
+publish (`wise`, `aws-sns`) can't use header auth; the API answers 400 and the error carries its
+message. Like `provider`, `verificationMethod` is an open string (`SourceVerificationMethod`).
+
 ### Connected sources (inbound)
 
 Connect a Stripe, GitHub or Paddle source with a least-privilege API key. Hookbase registers the
@@ -432,6 +459,57 @@ if (check.dryRun) {
 
 The outbound messages a bridge sends point back to where they came from:
 `(await hookbase.messages.get(appId, messageId)).bridge` is `{ inboundEventId, deliveryId, hop }`.
+
+### Shadow traffic (inbound)
+
+A shadow destination gets sampled copies of real webhooks with personal data replaced by fakes, for
+a [tunnel](https://www.hookbase.app/docs/receive/guide/tunnels) or a preview deployment. It never
+gets a delivery, and production delivery doesn't change. Pro and Business plans.
+
+```typescript
+// purpose is set on create and never changes. http only, no static IP; the URL is an external
+// host or one of your organization's tunnel URLs.
+const laptop = await hookbase.destinations.create({
+  name: 'Stripe handler (my laptop)',
+  url: 'https://api.hookbase.app/t/my-laptop/webhooks/stripe',
+  purpose: 'shadow',
+});
+
+// A route to a shadow destination is a shadow route: it copies sampleRate of the matching events
+// (0.0001-1, default 1) and makes no deliveries.
+const route = await hookbase.routes.create({
+  name: 'Stripe to my laptop',
+  sourceId: 'src_123',
+  destinationId: laptop.id,
+  sampleRate: 0.25,
+});
+route.mode; // 'shadow' (read-only: the destination's purpose); live routes read 'live'
+route.sampleRate; // 0.25; null on a live route
+await hookbase.routes.update(route.id, { sampleRate: 0.05 });
+
+// The copy log, newest first. Pass cursor back for the next page.
+const page = await hookbase.routes.listShadowDeliveries(route.id, { limit: 50 });
+for (const copy of page.data) {
+  console.log(copy.status, copy.reason, copy.statusCode, copy.scrubbedValues);
+}
+// Or every entry, following the cursor
+for await (const copy of hookbase.routes.listAllShadowDeliveries(route.id)) {
+  // ...
+}
+```
+
+`status` (`sending`, `delivered`, `failed`, `skipped`, `unknown`) and `reason` (`expired`,
+`too_large`, `http_status`, ...) are open strings (`ShadowDeliveryStatus`, `ShadowDeliveryReason`),
+as are `Destination.purpose` and `Route.mode` (`DestinationPurpose`). A copy's `error` and
+`responseExcerpt` are text from the receiving server: treat them as data and don't log them.
+`events.debug()` gives each route's `mode` and `sampleRate` in `filterEvaluations`, and for a shadow
+route whether the event is in its sample.
+
+Errors keep the API's `code`: `PURPOSE_IMMUTABLE` (409, `update()` with a different `purpose`),
+`SHADOW_DESTINATION_HTTP_ONLY`, `SAMPLE_RATE_NOT_ALLOWED` (on a live route), `SAMPLE_RATE_INVALID`,
+`ROUTE_PURPOSE_CONFLICT` (409, moving a route between a live and a shadow destination),
+`SHADOW_DESTINATION_NOT_ALLOWED` (a replay to a shadow destination), `FEATURE_DISABLED` (403, plan)
+and `INVALID_CURSOR`.
 
 ### Deliveries (inbound)
 
@@ -649,6 +727,25 @@ import type {
   HookbaseClientOptions,
 } from '@hookbase/sdk';
 ```
+
+## Upgrading to 4.4
+
+New in 4.4:
+
+- Shadow traffic: `purpose` on destinations (`DestinationPurpose`, set on create, sent on update
+  only when you set it), `mode` and `sampleRate` on routes, `sampleRate` on `routes.create()` and
+  `routes.update()`, `routes.listShadowDeliveries()` and `routes.listAllShadowDeliveries()`
+  (`ShadowDelivery`), and `mode`, `sampleRate` and `shadow` on each `events.debug()` route entry.
+- Source header auth: `verificationMethod` (`SourceVerificationMethod`) and `verificationHeader` on
+  sources, and on `sources.create()`, `update()` and `import()`.
+- `EventDebugInfo.filterEvaluations` is typed (`EventDebugFilterEvaluation[]`, was `unknown[]`).
+  Entries keep an index signature, so existing reads still compile.
+
+Type changes that may need small edits in strict TypeScript code:
+
+- New required properties (`Destination.purpose`, `Route.mode`, `Route.sampleRate`,
+  `Source.verificationMethod`, `Source.verificationHeader`) need adding where your code builds these
+  objects itself, such as test fixtures.
 
 ## Upgrading to 4.3
 
