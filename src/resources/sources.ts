@@ -128,8 +128,8 @@ export class SourcesResource extends BaseResource {
   /**
    * Replace the signing secret with a new Hookbase-generated one.
    *
-   * Only for providers whose secret Hookbase generates (catalog `secretSource` `operator` or
-   * `none`). The API answers 400 when there is nothing it can generate: providers that verify
+   * Only for providers whose secret Hookbase can generate (catalog `secretSource` `operator`,
+   * `either` or `none`). The API answers 400 when there is nothing it can generate: providers that verify
    * without a secret (`wise`, `aws-sns`), public-key providers (`discord`, `sendgrid`...),
    * vendor-issued secrets (`stripe`, `standard-webhooks`...) and secrets issued after
    * registration (`asana`, `notion`). Rotate those at the vendor, then `update()` the source.
