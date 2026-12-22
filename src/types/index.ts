@@ -2900,6 +2900,11 @@ export interface Filter {
   description: string | null;
   conditions: FilterCondition[];
   logic: string;
+  /**
+   * Whether the filter is on. While it is off, routes that use it by filter id stop applying it
+   * and forward every event that passes their schema; inline route conditions are unaffected.
+   */
+  isActive: boolean;
   createdAt: string;
   updatedAt: string;
 }
@@ -2917,6 +2922,13 @@ export interface UpdateFilterInput {
   description?: string;
   conditions?: FilterCondition[];
   logic?: string;
+  /**
+   * Turn the filter off or back on (a filter is always created on). While it is off, routes that
+   * use it by filter id forward every event that passes their schema, which can mean more
+   * deliveries; inline route conditions are unaffected. `true` re-checks the saved conditions and
+   * is a 400 if a saved regex is unsafe: send new `conditions` with it.
+   */
+  isActive?: boolean;
 }
 
 export interface ListFiltersParams {
