@@ -944,6 +944,34 @@ describe('Inbound Resources', () => {
       expect(result.id).toBe('fl_new');
     });
 
+    it('reads isActive from list and get', async () => {
+      mockFetch
+        .mockResolvedValueOnce(mockResponse({
+          filters: [{ id: 'fl_1', conditions: '[]', logic: 'AND', isActive: false }],
+          pagination: { total: 1, page: 1, pageSize: 20 },
+        }))
+        .mockResolvedValueOnce(mockResponse({
+          filter: { id: 'fl_1', conditions: '[]', logic: 'AND', isActive: true },
+        }));
+
+      expect((await client.filters.list()).data[0].isActive).toBe(false);
+      expect((await client.filters.get('fl_1')).isActive).toBe(true);
+    });
+
+    it('sends isActive on update, false included', async () => {
+      mockFetch
+        .mockResolvedValueOnce(mockResponse({ success: true }))
+        .mockResolvedValueOnce(mockResponse({ success: true }));
+
+      await client.filters.update('fl_1', { isActive: false });
+      expect(mockFetch.mock.calls[0][1].method).toBe('PATCH');
+      expect(JSON.parse(mockFetch.mock.calls[0][1].body)).toEqual({ isActive: false });
+
+      const conditions = [{ field: 'type', operator: 'equals', value: 'push' }];
+      await client.filters.update('fl_1', { isActive: true, conditions });
+      expect(JSON.parse(mockFetch.mock.calls[1][1].body)).toEqual({ isActive: true, conditions });
+    });
+
     it('should test filter conditions', async () => {
       mockFetch.mockResolvedValueOnce(mockResponse({
         matches: true,
